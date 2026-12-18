@@ -41,6 +41,7 @@ import {
 import { canSaveInPlace } from '../editor/files'
 import { usePrinter } from '../composables/usePrinter'
 
+defineProps<{ compact?: boolean }>()
 const emit = defineEmits<{ about: [] }>()
 const pr = usePrinter()
 const title = computed(() => docName.value ?? 'Untitled')
@@ -52,7 +53,7 @@ const iconUrl = `${import.meta.env.BASE_URL}icon.png`
 </script>
 
 <template>
-  <header class="topbar">
+  <header class="topbar" :class="{ compact }">
     <div class="brand">
       <img :src="iconUrl" alt="" width="26" height="26" />
       <div class="titles">
@@ -62,12 +63,17 @@ const iconUrl = `${import.meta.env.BASE_URL}icon.png`
     </div>
 
     <nav class="tools" aria-label="Toolbar">
+      <div v-if="compact" class="group">
+        <button class="icon-btn" :disabled="!canUndo" aria-label="Undo" @click="undo"><Icon :path="mdiUndo" /></button>
+        <button class="icon-btn" :disabled="!canRedo" aria-label="Redo" @click="redo"><Icon :path="mdiRedo" /></button>
+      </div>
       <div class="group">
-        <button class="icon-btn" title="New label" aria-label="New label" @click="newLabel"><Icon :path="mdiFilePlusOutline" /></button>
+        <button v-if="!compact" class="icon-btn" title="New label" aria-label="New label" @click="newLabel"><Icon :path="mdiFilePlusOutline" /></button>
         <button class="icon-btn" :title="`Open (${mod}O)`" aria-label="Open" @click="openDialogVisible = true"><Icon :path="mdiFolderOpenOutline" /></button>
         <button class="icon-btn" :title="`Save (${mod}S)`" aria-label="Save" @click="save"><Icon :path="mdiContentSave" /></button>
-        <DropMenu label="More" align="left">
+        <DropMenu label="More" :align="compact ? 'right' : 'left'">
           <template #button><Icon :path="mdiDotsVertical" /></template>
+          <button v-if="compact" role="menuitem" @click="newLabel"><Icon :path="mdiFilePlusOutline" :size="18" /> New label</button>
           <button role="menuitem" @click="saveToMyLabels"><Icon :path="mdiBookOpenVariantOutline" :size="18" /> Save a copy to My labels</button>
           <button role="menuitem" @click="saveAs">
             <Icon :path="mdiDownload" :size="18" /> {{ canSaveInPlace() ? 'Save as file…' : 'Download label file' }}
@@ -79,12 +85,12 @@ const iconUrl = `${import.meta.env.BASE_URL}icon.png`
         </DropMenu>
       </div>
 
-      <div class="group">
+      <div v-if="!compact" class="group">
         <button class="icon-btn" :disabled="!canUndo" :title="`Undo (${mod}Z)`" aria-label="Undo" @click="undo"><Icon :path="mdiUndo" /></button>
         <button class="icon-btn" :disabled="!canRedo" :title="`Redo (${mod}Y)`" aria-label="Redo" @click="redo"><Icon :path="mdiRedo" /></button>
       </div>
 
-      <div class="group add">
+      <div v-if="!compact" class="group add">
         <button class="tool" title="Add text" @click="addText()"><Icon :path="mdiFormatText" /><span>Text</span></button>
         <button class="tool" title="Add barcode" @click="addBarcode"><Icon :path="mdiBarcode" /><span>Barcode</span></button>
         <button class="tool" title="Add QR code" @click="addMatrix"><Icon :path="mdiQrcode" /><span>QR</span></button>
@@ -99,7 +105,7 @@ const iconUrl = `${import.meta.env.BASE_URL}icon.png`
       </div>
     </nav>
 
-    <div class="status" :class="pr.state.value" :title="status">
+    <div v-if="!compact" class="status" :class="pr.state.value" :title="status">
       <span class="dot" /> <span class="status-text">{{ status }}</span>
     </div>
   </header>
@@ -135,12 +141,9 @@ const iconUrl = `${import.meta.env.BASE_URL}icon.png`
 @media (max-width: 1180px) {
   .tool span, .tool-label { display: none; }
 }
-@media (max-width: 820px) {
-  .topbar { flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
-  .brand { flex: 1 1 auto; }
-  .status-text { display: none; }
-  .status { padding: 6px; }
-  .tools { order: 3; flex: 1 1 100%; justify-content: space-between; flex-wrap: wrap; row-gap: 4px; }
-  .group { padding: 0 2px; }
-}
+.topbar.compact { padding: 4px 4px 4px 10px; min-height: 52px; gap: 4px; padding-top: max(4px, env(safe-area-inset-top)); }
+.topbar.compact .brand { flex: 1 1 auto; }
+.topbar.compact .tools { flex: none; justify-content: flex-end; gap: 0; }
+.topbar.compact .group { padding: 0 2px; }
+.topbar.compact .group:first-child { border-right: 1px solid var(--line); }
 </style>

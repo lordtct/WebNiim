@@ -13,6 +13,7 @@ import {
 } from '@mdi/js'
 import Icon from './components/Icon.vue'
 import TopBar from './components/TopBar.vue'
+import AddBar from './components/AddBar.vue'
 import LabelCanvas from './components/LabelCanvas.vue'
 import PrinterPanel from './components/PrinterPanel.vue'
 import PrintPanel from './components/PrintPanel.vue'
@@ -66,6 +67,42 @@ const onNarrow = (e: MediaQueryListEvent) => (narrow.value = e.matches)
 narrowQuery.addEventListener('change', onNarrow)
 type Tab = 'edit' | 'label' | 'print'
 const tab = ref<Tab>('edit')
+
+// Phone: the label area is as tall as the label needs (no wasted space), within limits,
+// and shrinks while the on-screen keyboard is open so the label stays in view while typing.
+const vw = ref(window.innerWidth)
+const vh = ref(window.innerHeight)
+let tallest = window.innerHeight
+function onResize() {
+  vw.value = window.innerWidth
+  vh.value = window.innerHeight
+  if (window.innerWidth === lastW) tallest = Math.max(tallest, window.innerHeight)
+  else tallest = window.innerHeight // rotated: start over
+  lastW = window.innerWidth
+}
+let lastW = window.innerWidth
+window.addEventListener('resize', onResize)
+const isTextField = (a: Element | null) =>
+  !!a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !['checkbox', 'range', 'radio'].includes((a as HTMLInputElement).type)))
+const textFocused = ref(false)
+const onFocusChange = () => (textFocused.value = isTextField(document.activeElement))
+document.addEventListener('focusin', onFocusChange)
+document.addEventListener('focusout', () => setTimeout(onFocusChange, 0))
+const keyboardOpen = computed(() => narrow.value && textFocused.value && vh.value < tallest * 0.75)
+// keep the whole label in view when the keyboard opens or closes
+watch(keyboardOpen, (open) =>
+  setTimeout(() => {
+    canvasRef.value?.fit()
+    // the field being typed in goes just below the (now smaller) label
+    if (open) (document.activeElement as HTMLElement | null)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, 200),
+)
+const phoneCanvasH = computed(() => {
+  const aspect = doc.value.heightMm / doc.value.widthMm
+  const want = (vw.value - 28) * aspect + 28
+  const max = keyboardOpen.value ? vh.value * 0.42 : vh.value * 0.36
+  return Math.round(Math.max(keyboardOpen.value ? 120 : 170, Math.min(want, max)))
+})
 
 const canvasRef = ref<InstanceType<typeof LabelCanvas>>()
 const propsRef = ref<InstanceType<typeof PropertiesPanel>>()
@@ -219,6 +256,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('cut', onCut)
   document.removeEventListener('paste', onPaste)
   narrowQuery.removeEventListener('change', onNarrow)
+  window.removeEventListener('resize', onResize)
 })
 
 const printLabel = computed(() => {
@@ -233,12 +271,13 @@ const printLabel = computed(() => {
 <template>
   <div
     class="shell"
-    :class="{ narrow }"
+    :class="{ narrow, typing: keyboardOpen }"
+    :style="narrow ? { '--head-h': `${keyboardOpen ? phoneCanvasH : phoneCanvasH + 150}px` } : undefined"
     @dragover="onDragOver"
     @dragleave.self="dragging = false"
     @drop="onDrop"
   >
-    <TopBar @about="about" />
+    <TopBar :compact="narrow" @about="about" />
 
     <div class="main">
       <!-- left column (desktop) -->
@@ -251,11 +290,12 @@ const printLabel = computed(() => {
 
       <!-- editor -->
       <section class="editor">
-        <div class="canvas-area">
+        <div class="editor-head">
+        <div class="canvas-area" :style="narrow ? { height: `${phoneCanvasH}px` } : undefined">
           <LabelCanvas ref="canvasRef" @edit-text="onEditText" @cursor="cursor = $event" />
           <div v-if="dragging" class="drop-hint">Drop an image or a label file</div>
         </div>
-        <div class="statusbar">
+        <div v-show="!keyboardOpen" class="statusbar">
           <button
             class="icon-btn"
             :class="{ on: previewMode }"
@@ -285,8 +325,8 @@ const printLabel = computed(() => {
           <button class="icon-btn" title="Fit to window" aria-label="Fit to window" @click="canvasRef?.fit()"><Icon :path="mdiFitToScreenOutline" :size="18" /></button>
         </div>
 
-        <!-- phone / tablet panels -->
-        <div v-if="narrow" class="mobile">
+        <template v-if="narrow && !keyboardOpen">
+          <AddBar />
           <div class="tabs" role="tablist">
             <button role="tab" :aria-selected="tab === 'edit'" :class="{ on: tab === 'edit' }" @click="tab = 'edit'">
               <Icon :path="mdiPencilOutline" :size="18" /> Edit
@@ -296,8 +336,14 @@ const printLabel = computed(() => {
             </button>
             <button role="tab" :aria-selected="tab === 'print'" :class="{ on: tab === 'print' }" @click="tab = 'print'">
               <Icon :path="mdiPrinterOutline" :size="18" /> Printer
+              <span class="conn-dot" :class="pr.state.value" />
             </button>
           </div>
+        </template>
+        </div>
+
+        <!-- phone / tablet panels -->
+        <div v-if="narrow" class="mobile">
           <div class="tab-body">
             <template v-if="tab === 'edit'">
               <PropertiesPanel ref="propsRef" />
@@ -323,7 +369,7 @@ const printLabel = computed(() => {
     </div>
 
     <!-- phone: always-reachable print button -->
-    <div v-if="narrow && tab !== 'print'" class="print-fab">
+    <div v-if="narrow && tab !== 'print' && !keyboardOpen" class="print-fab">
       <button
         class="btn primary"
         :disabled="pr.printing.value || !pr.connected.value"
