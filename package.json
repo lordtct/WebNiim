@@ -10,12 +10,22 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource/bebas-neue": "^5.3.1",
+    "@fontsource/oswald": "^5.3.1",
+    "@fontsource/roboto": "^5.3.1",
+    "@fontsource/roboto-condensed": "^5.3.1",
+    "@fontsource/roboto-mono": "^5.3.1",
+    "@fontsource/roboto-slab": "^5.3.1",
+    "@mdi/js": "^7.4.47",
+    "bwip-js": "^4.11.4",
+    "idb-keyval": "^6.3.0",
     "vue": "^3.5.47"
   },
   "devDependencies": {
     "@types/w3c-web-serial": "^1.0.9",
     "@types/web-bluetooth": "^0.0.22",
     "@vitejs/plugin-vue": "^6.1.2",
+    "puppeteer-core": "^26.3.0",
     "typescript": "^6.0.3",
     "vite": "^8.4.4",
     "vue-tsc": "^3.4.3"

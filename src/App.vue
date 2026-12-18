@@ -1,253 +1,341 @@
 <script setup lang="ts">
-import { computed, ref, watch, watchEffect, useTemplateRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  mdiEyeOutline,
+  mdiFitToScreenOutline,
+  mdiMagnet,
+  mdiMagnifyMinusOutline,
+  mdiMagnifyPlusOutline,
+  mdiPencilOutline,
+  mdiPrinter,
+  mdiPrinterOutline,
+  mdiRuler,
+} from '@mdi/js'
+import Icon from './components/Icon.vue'
+import TopBar from './components/TopBar.vue'
+import LabelCanvas from './components/LabelCanvas.vue'
+import PrinterPanel from './components/PrinterPanel.vue'
+import PrintPanel from './components/PrintPanel.vue'
+import LabelPanel from './components/LabelPanel.vue'
+import BatchPanel from './components/BatchPanel.vue'
+import PropertiesPanel from './components/PropertiesPanel.vue'
+import LayersPanel from './components/LayersPanel.vue'
+import OpenDialog from './components/OpenDialog.vue'
+import AppDialog from './components/AppDialog.vue'
+import Toasts from './components/Toasts.vue'
 import { usePrinter } from './composables/usePrinter'
-import { D110, formatSize } from './niimbot'
-import { renderTextLabel } from './render/textLabel'
-import { blackDots, paintPreview, printBand, rasterize, toPrintPage } from './render/raster'
+import { showDialog, activeDialog } from './composables/useDialog'
+import { notify, errorText } from './composables/useToast'
+import { D110 } from './niimbot/models'
+import {
+  deleteSelected,
+  doc,
+  duplicateSelected,
+  loadDocument,
+  model,
+  nudgeSelected,
+  previewMode,
+  redo,
+  restoreAutosave,
+  selected,
+  selectedId,
+  undo,
+} from './editor/store'
+import { settings } from './editor/settings'
+import {
+  addImageFromBlob,
+  confirmDiscard,
+  copySelection,
+  cutSelection,
+  openDialogVisible,
+  pasteFromEvent,
+  save,
+} from './editor/actions'
+import { plannedLabels, printDocument } from './editor/printing'
+import { parseDoc } from './model/document'
+import { loadCodes } from './render/codes'
 
 const pr = usePrinter()
+watch(pr.model, (m) => (model.value = m ?? D110), { immediate: true })
 
-// ---------- label settings (remembered in this browser) ----------
-const FONTS = [
-  { label: 'Sans', value: 'system-ui, "Segoe UI", Roboto, Arial, sans-serif' },
-  { label: 'Serif', value: 'Georgia, "Times New Roman", serif' },
-  { label: 'Mono', value: 'Consolas, "Roboto Mono", monospace' },
-]
-interface Settings {
-  text: string
-  sizeIndex: number
-  font: number
-  bold: boolean
-  italic: boolean
-  density: number
-  copies: number
+// ---------------- layout ----------------
+
+const narrowQuery = window.matchMedia('(max-width: 999px)')
+const narrow = ref(narrowQuery.matches)
+const onNarrow = (e: MediaQueryListEvent) => (narrow.value = e.matches)
+narrowQuery.addEventListener('change', onNarrow)
+type Tab = 'edit' | 'label' | 'print'
+const tab = ref<Tab>('edit')
+
+const canvasRef = ref<InstanceType<typeof LabelCanvas>>()
+const propsRef = ref<InstanceType<typeof PropertiesPanel>>()
+const cursor = ref<{ x: number; y: number } | null>(null)
+const cursorText = computed(() => {
+  const c = cursor.value
+  if (!c) return ''
+  return `${c.x.toFixed(1)}, ${c.y.toFixed(1)} mm`
+})
+const zoomPct = computed(() => canvasRef.value?.zoomPct ?? 100)
+
+function onEditText(id: number) {
+  selectedId.value = id
+  if (narrow.value) tab.value = 'edit'
+  propsRef.value?.focusText()
 }
-const KEY = 'webniim.quick'
-const defaults: Settings = { text: 'Lucius', sizeIndex: 0, font: 0, bold: true, italic: false, density: 3, copies: 1 }
-const loaded = (() => {
-  try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') } as Settings
-  } catch {
-    return defaults
+
+// on phones, selecting something shows its properties
+watch(selectedId, (id) => {
+  if (id !== null && narrow.value) tab.value = 'edit'
+})
+
+// ---------------- keyboard & clipboard ----------------
+
+const editable = (t: EventTarget | null) => {
+  const el = t as HTMLElement | null
+  if (!el) return false
+  return el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)
+}
+
+function onKey(ev: KeyboardEvent) {
+  if (activeDialog.value || openDialogVisible.value) return
+  const mod = ev.ctrlKey || ev.metaKey
+  const k = ev.key.toLowerCase()
+  if (mod && k === 's') {
+    ev.preventDefault()
+    void save()
+    return
   }
-})()
-const s = ref<Settings>(loaded)
-watch(s, (v) => localStorage.setItem(KEY, JSON.stringify(v)), { deep: true })
-
-const model = computed(() => pr.model.value ?? D110)
-const size = computed(() => model.value.presets[s.value.sizeIndex] ?? model.value.presets[0])
-
-// ---------- rendering ----------
-const raster = computed(() =>
-  rasterize(
-    renderTextLabel(
-      {
-        text: s.value.text,
-        widthMm: size.value.width,
-        heightMm: size.value.height,
-        fontFamily: FONTS[s.value.font]?.value ?? FONTS[0].value,
-        bold: s.value.bold,
-        italic: s.value.italic,
-        paddingMm: 0.5,
-      },
-      model.value,
-    ),
-  ),
-)
-const preview = useTemplateRef<HTMLCanvasElement>('preview')
-watchEffect(() => {
-  if (preview.value) paintPreview(preview.value, raster.value, model.value)
-}, { flush: 'post' })
-
-const printableMm = computed(() => {
-  const b = printBand(raster.value.height, model.value)
-  return b.count / model.value.dotsPerMm
-})
-const empty = computed(() => blackDots(raster.value) === 0)
-
-// ---------- printing ----------
-const canPrint = computed(() => pr.connected.value && !pr.printing.value && !empty.value)
-async function print() {
-  if (!canPrint.value) return
-  const page = toPrintPage(raster.value, model.value)
-  await pr.print(page, Math.max(1, Math.min(99, s.value.copies)), s.value.density)
-}
-const progressText = computed(() => {
-  const p = pr.progress.value
-  if (!p) return 'Starting…'
-  if (p.pages > 1 && p.stage === 'Printing') return `Printing ${Math.min(p.page + 1, p.pages)} of ${p.pages}…`
-  return `${p.stage}…`
-})
-function onKey(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
-    e.preventDefault()
-    void print()
+  if (mod && k === 'p') {
+    ev.preventDefault()
+    void printDocument()
+    return
+  }
+  if (mod && k === 'o') {
+    ev.preventDefault()
+    openDialogVisible.value = true
+    return
+  }
+  if (editable(ev.target)) return
+  if (mod && k === 'z' && !ev.shiftKey) {
+    ev.preventDefault()
+    undo()
+  } else if (mod && (k === 'y' || (k === 'z' && ev.shiftKey))) {
+    ev.preventDefault()
+    redo()
+  } else if (mod && k === 'd') {
+    ev.preventDefault()
+    duplicateSelected()
+  } else if (k === 'delete' || k === 'backspace') {
+    if (selected.value) {
+      ev.preventDefault()
+      deleteSelected()
+    }
+  } else if (k === 'escape') {
+    selectedId.value = null
+  } else if (k.startsWith('arrow') && selected.value) {
+    ev.preventDefault()
+    const step = ev.shiftKey ? 1 : 1 / model.value.dotsPerMm
+    const dx = k === 'arrowleft' ? -step : k === 'arrowright' ? step : 0
+    const dy = k === 'arrowup' ? -step : k === 'arrowdown' ? step : 0
+    nudgeSelected(dx, dy)
   }
 }
 
-// ---------- printer panel ----------
-const rollPct = computed(() => {
-  const r = pr.roll.value
-  return r && r.total > 0 ? Math.round((100 * r.remaining) / r.total) : 0
+function onCopy(ev: ClipboardEvent) {
+  if (!editable(ev.target) && !window.getSelection()?.toString()) copySelection(ev)
+}
+function onCut(ev: ClipboardEvent) {
+  if (!editable(ev.target) && !window.getSelection()?.toString()) cutSelection(ev)
+}
+function onPaste(ev: ClipboardEvent) {
+  if (!editable(ev.target) && !activeDialog.value) void pasteFromEvent(ev)
+}
+
+// ---------------- drag & drop ----------------
+
+const dragging = ref(false)
+function onDragOver(ev: DragEvent) {
+  if (!ev.dataTransfer?.types.includes('Files')) return
+  ev.preventDefault()
+  dragging.value = true
+}
+async function onDrop(ev: DragEvent) {
+  dragging.value = false
+  const f = ev.dataTransfer?.files?.[0]
+  if (!f) return
+  ev.preventDefault()
+  if (/\.(nlbl|json)$/i.test(f.name)) {
+    if (!(await confirmDiscard())) return
+    try {
+      loadDocument(parseDoc(await f.text()), { name: f.name.replace(/\.(nlbl|json)$/i, '') })
+    } catch (e) {
+      notify('error', 'Can’t open this file', errorText(e))
+    }
+  } else if (f.type.startsWith('image/')) {
+    await addImageFromBlob(f, f.name)
+  } else notify('warning', 'Unsupported file', 'Drop an image or a .nlbl label file.')
+}
+
+// ---------------- about ----------------
+
+function about() {
+  void showDialog({
+    title: 'WebNiim',
+    text:
+      'Label designer for Niimbot printers, running entirely in your browser. Talks to the printer over USB (Web Serial) or Bluetooth (Web Bluetooth). ' +
+      'Labels are saved in this browser (My labels) or as .nlbl files that NiimPrintX for Windows opens too. ' +
+      'Shortcuts: Ctrl+S save · Ctrl+O open · Ctrl+P print · Ctrl+Z/Y undo/redo · Ctrl+D duplicate · arrows nudge (Shift = 1 mm) · Alt while dragging = no snapping.',
+    cancelValue: null,
+    buttons: [{ label: 'Close', value: null, kind: 'primary' }],
+  })
+}
+
+// ---------------- lifecycle ----------------
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKey)
+  document.addEventListener('copy', onCopy)
+  document.addEventListener('cut', onCut)
+  document.addEventListener('paste', onPaste)
+  await restoreAutosave()
+  // installed app opened with a .nlbl file
+  const lq = (window as unknown as { launchQueue?: { setConsumer(f: (p: { files: FileSystemFileHandle[] }) => void): void } }).launchQueue
+  lq?.setConsumer(async ({ files }) => {
+    const handle = files[0]
+    if (!handle || !(await confirmDiscard())) return
+    try {
+      const file = await handle.getFile()
+      loadDocument(parseDoc(await file.text()), { name: file.name.replace(/\.(nlbl|json)$/i, ''), handle })
+    } catch (e) {
+      notify('error', 'Can’t open this file', errorText(e))
+    }
+  })
+  // the barcode engine is big; fetch it while the user looks at the page
+  setTimeout(() => void loadCodes(), 300)
 })
-const batteryText = computed(() => (pr.battery.value == null ? '—' : `${pr.battery.value} / 4`))
-const statusText = computed(() =>
-  pr.state.value === 'connected'
-    ? pr.printing.value
-      ? 'Printing'
-      : 'Ready'
-    : pr.state.value === 'connecting'
-      ? 'Connecting…'
-      : 'Not connected',
-)
-const logOpen = ref(false)
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  document.removeEventListener('copy', onCopy)
+  document.removeEventListener('cut', onCut)
+  document.removeEventListener('paste', onPaste)
+  narrowQuery.removeEventListener('change', onNarrow)
+})
+
+const printLabel = computed(() => {
+  if (pr.printing.value) {
+    const p = pr.progress.value
+    return p && p.total > 1 ? `Printing ${Math.min(p.done + 1, p.total)} of ${p.total}…` : 'Printing…'
+  }
+  return plannedLabels.value > 1 ? `Print ${plannedLabels.value}` : 'Print'
+})
 </script>
 
 <template>
-  <div class="app" @keydown="onKey" tabindex="-1">
-    <header class="topbar">
-      <div class="brand">
-        <img src="/icon.png" alt="" width="28" height="28" />
-        <span>WebNiim</span>
-      </div>
-      <div class="pill" :class="pr.state.value">
-        <span class="dot" />
-        {{ statusText }}
-        <span v-if="pr.connected.value" class="muted">· {{ pr.transportKind.value === 'ble' ? pr.printerName.value : 'USB' }}</span>
-      </div>
-    </header>
+  <div
+    class="shell"
+    :class="{ narrow }"
+    @dragover="onDragOver"
+    @dragleave.self="dragging = false"
+    @drop="onDrop"
+  >
+    <TopBar @about="about" />
 
-    <main class="layout">
-      <!-- Printer -->
-      <section class="card printer">
-        <h2>Printer</h2>
+    <div class="main">
+      <!-- left column (desktop) -->
+      <aside v-if="!narrow" class="col left">
+        <PrinterPanel />
+        <PrintPanel />
+        <LabelPanel />
+        <BatchPanel />
+      </aside>
 
-        <template v-if="pr.state.value !== 'connected'">
-          <p class="muted">Connect your Niimbot D110 by USB cable or Bluetooth.</p>
-          <div class="stack">
-            <button class="btn primary" :disabled="!pr.canUsb || pr.state.value === 'connecting'" @click="pr.connectUsb">
-              Connect USB
+      <!-- editor -->
+      <section class="editor">
+        <div class="canvas-area">
+          <LabelCanvas ref="canvasRef" @edit-text="onEditText" @cursor="cursor = $event" />
+          <div v-if="dragging" class="drop-hint">Drop an image or a label file</div>
+        </div>
+        <div class="statusbar">
+          <button
+            class="icon-btn"
+            :class="{ on: previewMode }"
+            :aria-pressed="previewMode"
+            title="Print preview (exact dots)"
+            aria-label="Print preview"
+            @click="previewMode = !previewMode"
+          >
+            <Icon :path="mdiEyeOutline" :size="18" /><span class="lbl">Preview</span>
+          </button>
+          <button
+            class="icon-btn"
+            :class="{ on: settings.snap }"
+            :aria-pressed="settings.snap"
+            title="Snap to edges, centre and other items (hold Alt to bypass)"
+            aria-label="Snapping"
+            @click="settings.snap = !settings.snap"
+          >
+            <Icon :path="mdiMagnet" :size="18" /><span class="lbl">Snap</span>
+          </button>
+          <span class="muted small cursor-pos"><Icon v-if="cursorText" :path="mdiRuler" :size="14" /> {{ cursorText }}</span>
+          <span class="spacer" />
+          <span class="muted small size-text">{{ doc.widthMm }} × {{ doc.heightMm }} mm</span>
+          <button class="icon-btn" title="Zoom out" aria-label="Zoom out" @click="canvasRef?.zoomOut()"><Icon :path="mdiMagnifyMinusOutline" :size="18" /></button>
+          <span class="zoom small">{{ zoomPct }}%</span>
+          <button class="icon-btn" title="Zoom in" aria-label="Zoom in" @click="canvasRef?.zoomIn()"><Icon :path="mdiMagnifyPlusOutline" :size="18" /></button>
+          <button class="icon-btn" title="Fit to window" aria-label="Fit to window" @click="canvasRef?.fit()"><Icon :path="mdiFitToScreenOutline" :size="18" /></button>
+        </div>
+
+        <!-- phone / tablet panels -->
+        <div v-if="narrow" class="mobile">
+          <div class="tabs" role="tablist">
+            <button role="tab" :aria-selected="tab === 'edit'" :class="{ on: tab === 'edit' }" @click="tab = 'edit'">
+              <Icon :path="mdiPencilOutline" :size="18" /> Edit
             </button>
-            <button class="btn" :disabled="!pr.canBluetooth || pr.state.value === 'connecting'" @click="pr.connectBluetooth">
-              Connect Bluetooth
+            <button role="tab" :aria-selected="tab === 'label'" :class="{ on: tab === 'label' }" @click="tab = 'label'">
+              <Icon :path="mdiRuler" :size="18" /> Label
+            </button>
+            <button role="tab" :aria-selected="tab === 'print'" :class="{ on: tab === 'print' }" @click="tab = 'print'">
+              <Icon :path="mdiPrinterOutline" :size="18" /> Printer
             </button>
           </div>
-          <p v-if="!pr.canUsb && !pr.canBluetooth" class="warn">
-            This browser can’t talk to printers. Open WebNiim in Chrome or Edge.
-          </p>
-          <p v-else-if="!pr.canUsb" class="muted small">USB printing needs Chrome or Edge on a computer.</p>
-        </template>
-
-        <template v-else>
-          <dl class="facts">
-            <dt>Model</dt>
-            <dd>{{ pr.model.value?.name ?? `Unknown (type ${pr.info.value?.deviceType ?? '?'})` }}</dd>
-            <dt>Firmware</dt>
-            <dd>{{ pr.info.value?.firmware ?? '—' }} <span class="muted">/ hw {{ pr.info.value?.hardware ?? '—' }}</span></dd>
-            <dt>Serial</dt>
-            <dd class="mono">{{ pr.info.value?.serial ?? '—' }}</dd>
-            <dt>Battery</dt>
-            <dd>{{ batteryText }}</dd>
-          </dl>
-
-          <div class="roll" v-if="pr.roll.value">
-            <div class="roll-head">
-              <span>Roll</span>
-              <span><b>{{ pr.roll.value.remaining }}</b> <span class="muted">of {{ pr.roll.value.total }} left</span></span>
-            </div>
-            <div class="bar"><div :style="{ width: rollPct + '%' }" :class="{ low: rollPct < 10 }" /></div>
-            <div class="muted small mono">{{ pr.roll.value.barcode }}</div>
+          <div class="tab-body">
+            <template v-if="tab === 'edit'">
+              <PropertiesPanel ref="propsRef" />
+              <LayersPanel />
+            </template>
+            <template v-else-if="tab === 'label'">
+              <LabelPanel />
+              <BatchPanel />
+            </template>
+            <template v-else>
+              <PrinterPanel />
+              <PrintPanel />
+            </template>
           </div>
-          <p v-else class="muted small">No roll detected (lid open or a roll without an RFID tag).</p>
-
-          <div class="row">
-            <button class="btn" :disabled="pr.printing.value" @click="pr.refresh">Refresh</button>
-            <button class="btn" :disabled="pr.printing.value" @click="pr.disconnect">Disconnect</button>
-          </div>
-        </template>
+        </div>
       </section>
 
-      <!-- Label -->
-      <section class="card label">
-        <div v-if="pr.message.value" class="toast" :class="pr.message.value.kind" role="status">
-          <div>
-            <b>{{ pr.message.value.title }}</b>
-            <div v-if="pr.message.value.text">{{ pr.message.value.text }}</div>
-          </div>
-          <button class="x" aria-label="Dismiss" @click="pr.dismissMessage">×</button>
-        </div>
+      <!-- right column (desktop) -->
+      <aside v-if="!narrow" class="col right">
+        <PropertiesPanel ref="propsRef" />
+        <LayersPanel />
+      </aside>
+    </div>
 
-        <h2>Label</h2>
+    <!-- phone: always-reachable print button -->
+    <div v-if="narrow && tab !== 'print'" class="print-fab">
+      <button
+        class="btn primary"
+        :disabled="pr.printing.value || !pr.connected.value"
+        @click="printDocument"
+      >
+        <Icon :path="mdiPrinter" /> {{ pr.connected.value ? printLabel : 'Not connected' }}
+      </button>
+      <button v-if="!pr.connected.value" class="btn" @click="tab = 'print'">Connect</button>
+    </div>
 
-        <div class="preview-wrap">
-          <canvas
-            ref="preview"
-            class="preview"
-            :style="{ aspectRatio: `${raster.width} / ${raster.height}` }"
-            :aria-label="`Print preview of ${s.text}`"
-          />
-        </div>
-        <p class="muted small center">
-          {{ formatSize(size) }} · printable height {{ printableMm.toFixed(1) }} mm (the hatched strips can’t print)
-        </p>
-
-        <label class="field">
-          <span>Text</span>
-          <textarea v-model="s.text" rows="2" placeholder="Type the label text" spellcheck="false" />
-        </label>
-
-        <div class="grid">
-          <label class="field">
-            <span>Label size</span>
-            <select v-model.number="s.sizeIndex">
-              <option v-for="(p, i) in model.presets" :key="i" :value="i">{{ formatSize(p) }}</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Font</span>
-            <select v-model.number="s.font">
-              <option v-for="(f, i) in FONTS" :key="f.label" :value="i">{{ f.label }}</option>
-            </select>
-          </label>
-          <div class="field">
-            <span>Style</span>
-            <div class="seg">
-              <button :class="{ on: s.bold }" :aria-pressed="s.bold" @click="s.bold = !s.bold"><b>B</b></button>
-              <button :class="{ on: s.italic }" :aria-pressed="s.italic" @click="s.italic = !s.italic"><i>I</i></button>
-            </div>
-          </div>
-          <div class="field">
-            <span>Darkness</span>
-            <div class="seg">
-              <button
-                v-for="d in model.maxDensity"
-                :key="d"
-                :class="{ on: s.density === d }"
-                :aria-pressed="s.density === d"
-                @click="s.density = d"
-              >
-                {{ d }}
-              </button>
-            </div>
-          </div>
-          <label class="field">
-            <span>Copies</span>
-            <input v-model.number="s.copies" type="number" min="1" max="99" />
-          </label>
-        </div>
-
-        <button class="btn primary big" :disabled="!canPrint" @click="print">
-          <template v-if="pr.printing.value">{{ progressText }}</template>
-          <template v-else-if="!pr.connected.value">Connect a printer to print</template>
-          <template v-else>Print {{ s.copies > 1 ? `${s.copies} labels` : '' }}</template>
-        </button>
-      </section>
-    </main>
-
-    <details class="log" :open="logOpen" @toggle="logOpen = ($event.target as HTMLDetailsElement).open">
-      <summary>Protocol log <span class="muted">({{ pr.log.value.length }})</span></summary>
-      <div class="row"><button class="btn small" @click="pr.clearLog">Clear</button></div>
-      <pre>{{ logOpen ? pr.log.value.join('\n') : '' }}</pre>
-    </details>
+    <OpenDialog />
+    <AppDialog />
+    <Toasts />
   </div>
 </template>

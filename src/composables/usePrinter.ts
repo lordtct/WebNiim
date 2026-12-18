@@ -14,17 +14,23 @@ import {
   serialSupported,
   type DeviceInfo,
   type PrintPage,
-  type PrintProgress,
   type RollInfo,
   type Transport,
 } from '../niimbot'
+import { errorText, notify } from './useToast'
 
 export type ConnState = 'idle' | 'connecting' | 'connected'
-export type MessageKind = 'info' | 'success' | 'warning' | 'error'
-export interface Message {
-  kind: MessageKind
-  title: string
-  text?: string
+
+export interface PrintJob {
+  page: PrintPage
+  copies: number
+}
+
+export interface JobProgress {
+  /** labels finished so far, over all jobs */
+  done: number
+  total: number
+  stage: string
 }
 
 const POLL_MS = 4000
@@ -37,14 +43,13 @@ const info = ref<DeviceInfo | null>(null)
 const roll = ref<RollInfo | null>(null)
 const battery = ref<number | null>(null)
 const printing = ref(false)
-const progress = ref<PrintProgress | null>(null)
-const message = ref<Message | null>(null)
+const progress = ref<JobProgress | null>(null)
 const log = ref<string[]>([])
+let abort: AbortController | null = null
 
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let pollTick = 0
 let pollFailures = 0
-let messageTimer: ReturnType<typeof setTimeout> | undefined
 let started = false
 const t0 = performance.now()
 
@@ -53,14 +58,6 @@ function addLog(line: string) {
   log.value.push(`${ms} ${line}`)
   if (log.value.length > MAX_LOG) log.value.splice(0, log.value.length - MAX_LOG)
 }
-
-function notify(kind: MessageKind, title: string, text?: string) {
-  message.value = { kind, title, text }
-  clearTimeout(messageTimer)
-  if (kind === 'success' || kind === 'info') messageTimer = setTimeout(() => (message.value = null), 4000)
-}
-
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 function reset() {
   clearInterval(pollTimer)
@@ -176,27 +173,39 @@ async function refresh(): Promise<void> {
   }
 }
 
-async function print(page: PrintPage, copies: number, density: number): Promise<boolean> {
+/**
+ * Prints jobs one after another. Returns the number of labels printed.
+ * Errors are reported as toasts.
+ */
+async function printJobs(jobs: PrintJob[], density: number): Promise<number> {
   const p = printer.value
-  if (!p || printing.value) return false
+  if (!p || printing.value || jobs.length === 0) return 0
   printing.value = true
-  progress.value = null
+  abort = new AbortController()
+  const total = jobs.reduce((n, j) => n + j.copies, 0)
+  let done = 0
+  progress.value = { done: 0, total, stage: 'Preparing' }
   try {
-    await p.print(page, {
-      copies,
-      density,
-      labelType: roll.value?.type && roll.value.type > 0 ? roll.value.type : 1,
-      onProgress: (x) => (progress.value = x),
-    })
-    notify('success', copies === 1 ? 'Printed 1 label' : `Printed ${copies} labels`)
-    return true
+    for (const job of jobs) {
+      await p.print(job.page, {
+        copies: job.copies,
+        density,
+        labelType: roll.value?.type && roll.value.type > 0 ? roll.value.type : 1,
+        signal: abort.signal,
+        onProgress: (x) =>
+          (progress.value = { done: done + Math.min(x.page, job.copies), total, stage: x.stage }),
+      })
+      done += job.copies
+    }
+    notify('success', total === 1 ? 'Printed 1 label' : `Printed ${total} labels`)
   } catch (e) {
-    if (e instanceof PrinterAsleepError) notify('warning', 'Wake the printer', e.message)
-    else notify('error', 'Printing failed', errorText(e))
-    return false
+    if (abort.signal.aborted) notify('info', 'Printing stopped', done ? `${done} of ${total} labels were printed.` : undefined)
+    else if (e instanceof PrinterAsleepError) notify('warning', 'Wake the printer', e.message)
+    else notify('error', 'Printing failed', errorText(e) + (done ? ` (${done} of ${total} labels printed)` : ''))
   } finally {
     printing.value = false
     progress.value = null
+    abort = null
     if (printer.value === p) {
       try {
         roll.value = await p.roll()
@@ -205,6 +214,11 @@ async function print(page: PrintPage, copies: number, density: number): Promise<
       }
     }
   }
+  return done
+}
+
+function cancelPrint() {
+  abort?.abort()
 }
 
 /** Starts auto-connect (once per page). */
@@ -229,7 +243,6 @@ export function usePrinter() {
     battery,
     printing,
     progress,
-    message,
     log,
     connected: computed(() => state.value === 'connected'),
     model: computed(() => (info.value ? modelByDeviceType(info.value.deviceType) : undefined)),
@@ -241,8 +254,8 @@ export function usePrinter() {
     connectBluetooth,
     disconnect,
     refresh,
-    print,
-    dismissMessage: () => (message.value = null),
+    printJobs,
+    cancelPrint,
     clearLog: () => (log.value = []),
   }
 }

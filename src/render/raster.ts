@@ -49,7 +49,35 @@ export function toPrintPage(r: MonoRaster, model: PrinterModel, rotate180 = fals
   return { width: band, height: r.width, rows }
 }
 
-export const blackDots = (r: MonoRaster): number => r.black.reduce((n, b) => n + b, 0)
+/** The raster as a canvas: black dots on white. */
+export function rasterToCanvas(r: MonoRaster): OffscreenCanvas {
+  const c = new OffscreenCanvas(r.width, r.height)
+  const ctx = c.getContext('2d')!
+  const img = ctx.createImageData(r.width, r.height)
+  for (let i = 0; i < r.black.length; i++) {
+    const v = r.black[i] ? 0 : 255
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v
+    img.data[i * 4 + 3] = 255
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}
+
+export function rasterToPng(r: MonoRaster): Promise<Blob> {
+  return rasterToCanvas(r).convertToBlob({ type: 'image/png' })
+}
+
+/** Small PNG data URL (for thumbnails). */
+export function rasterToDataUrl(r: MonoRaster): string {
+  const src = rasterToCanvas(r)
+  const c = document.createElement('canvas')
+  c.width = r.width
+  c.height = r.height
+  c.getContext('2d')!.drawImage(src, 0, 0)
+  return c.toDataURL('image/png')
+}
+
+export const blackDots =(r: MonoRaster): number => r.black.reduce((n, b) => n + b, 0)
 
 /** Paints the raster the way it will print: dots dark, unprintable strips shaded. */
 export function paintPreview(canvas: HTMLCanvasElement, r: MonoRaster, model: PrinterModel): void {
