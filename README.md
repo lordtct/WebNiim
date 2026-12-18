@@ -1,5 +1,7 @@
 # WebNiim
 
+**Open it:** https://lordtct.github.io/WebNiim/ (Chrome or Edge). Every push to `main` deploys there automatically.
+
 WebNiim is a label designer for Niimbot printers that runs in your browser. It is written in Vue 3 and TypeScript.
 
 It connects to the printer directly from the browser:
